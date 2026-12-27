@@ -12,10 +12,11 @@ permissions:
 
 concurrency:
   group: localdevvpn-ios-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
+    # GitHub-hosted macOS runner with Xcode and iOS SDK.
     runs-on: macos-15
     timeout-minutes: 45
 
@@ -23,11 +24,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode and show versions
+      - name: Verify Xcode environment
         run: |
           set -euo pipefail
           xcode-select -p
           xcodebuild -version
+          xcodebuild -showsdks
           xcodebuild -list -project LocalDevVPN.xcodeproj
 
       - name: Cache Swift packages
@@ -40,47 +42,58 @@ jobs:
 
       - name: Resolve Swift packages
         run: |
-          set -o pipefail
+          set -euo pipefail
           xcodebuild -resolvePackageDependencies \
             -project LocalDevVPN.xcodeproj \
             -scheme LocalDevVPN \
             2>&1 | tee "$RUNNER_TEMP/resolve-packages.log"
 
-      - name: Build unsigned iOS app
+      - name: Build iOS app and VPN extension
         run: |
-          set -o pipefail
+          set -euo pipefail
+          DERIVED_DATA="$RUNNER_TEMP/DerivedData"
           xcodebuild build \
             -project LocalDevVPN.xcodeproj \
             -scheme LocalDevVPN \
             -configuration Release \
-            -destination "generic/platform=iOS" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DATA" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_IDENTITY= \
             2>&1 | tee "$RUNNER_TEMP/xcodebuild-build.log"
 
-      - name: Package unsigned IPA
+      - name: Package and validate unsigned IPA
         run: |
           set -euo pipefail
-          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/LocalDevVPN.app"
-          if [ ! -d "$APP_PATH" ]; then
-            echo "::error::LocalDevVPN.app was not found at: $APP_PATH"
-            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 4 -print || true
+          PRODUCTS="$RUNNER_TEMP/DerivedData/Build/Products"
+          APP_PATH="$(find "$PRODUCTS" -maxdepth 3 -type d -name 'LocalDevVPN.app' -print -quit)"
+
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "::error::LocalDevVPN.app was not produced by Xcode."
+            find "$PRODUCTS" -maxdepth 4 -print || true
             exit 1
           fi
-          APPEX_PATH=$(find "$APP_PATH/PlugIns" -maxdepth 1 -type d -name "*.appex" -print -quit 2>/dev/null || true)
-          if [ -z "$APPEX_PATH" ]; then
-            echo "::error::TunnelProv.appex is missing; VPN extension was not embedded."
-            find "$APP_PATH" -maxdepth 4 -print
+
+          APPEX_PATH="$(find "$APP_PATH/PlugIns" -maxdepth 1 -type d -name 'TunnelProv.appex' -print -quit 2>/dev/null || true)"
+          if [ -z "$APPEX_PATH" ] || [ ! -d "$APPEX_PATH" ]; then
+            echo "::error::TunnelProv.appex was not embedded in the app."
+            find "$APP_PATH" -maxdepth 5 -print || true
             exit 1
           fi
+
+          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$APPEX_PATH/Info.plist" | grep -Fx 'com.apple.networkextension.packet-tunnel'
+
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$APP_PATH" "$RUNNER_TEMP/ipa/Payload/LocalDevVPN.app"
-          cd "$RUNNER_TEMP/ipa"
-          ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
+          (
+            cd "$RUNNER_TEMP/ipa"
+            ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
+          )
+
           test -s "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
-          unzip -l "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
+          unzip -t "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
@@ -101,12 +114,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Build notice
+      - name: Build summary
         if: always()
         run: |
           {
             echo "## LocalDevVPN iOS build"
             echo ""
-            echo "- Output: unsigned IPA build artifact (when build succeeds)"
-            echo "- An unsigned IPA is not installable until signed with valid Apple provisioning and VPN Network Extension entitlements."
+            echo "- Runner: macos-15"
+            echo "- Product: unsigned iOS IPA"
+            echo "- VPN extension: TunnelProv.appex is required and validated"
+            echo "- Signing: disabled for build-only packaging"
+            echo ""
+            echo "An unsigned IPA still requires valid Apple signing/provisioning and the VPN Network Extension entitlement before it can be installed."
           } >> "$GITHUB_STEP_SUMMARY"
