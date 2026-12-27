@@ -10,70 +10,95 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: localdevvpn-ios-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    # Use a standard GitHub-hosted macOS runner; xcode-27 is not a hosted runner label.
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
+      - name: Select Xcode and show versions
         run: |
+          set -euo pipefail
           xcode-select -p
           xcodebuild -version
+          xcodebuild -list -project LocalDevVPN.xcodeproj
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Developer/Xcode/DerivedData/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('LocalDevVPN.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
 
       - name: Resolve Swift packages
         run: |
+          set -o pipefail
           xcodebuild -resolvePackageDependencies \
             -project LocalDevVPN.xcodeproj \
-            -scheme LocalDevVPN
+            -scheme LocalDevVPN \
+            2>&1 | tee "$RUNNER_TEMP/resolve-packages.log"
 
-      - name: Build unsigned iOS archive
+      - name: Build unsigned iOS app
         run: |
           set -o pipefail
-          xcodebuild archive \
+          xcodebuild build \
             -project LocalDevVPN.xcodeproj \
             -scheme LocalDevVPN \
             -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/LocalDevVPN.xcarchive" \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            | tee "$RUNNER_TEMP/xcodebuild-archive.log"
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-build.log"
 
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
-          APP_PATH="$RUNNER_TEMP/LocalDevVPN.xcarchive/Products/Applications/LocalDevVPN.app"
-          test -d "$APP_PATH" || {
-            echo "::error::The archived LocalDevVPN.app was not found."
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/LocalDevVPN.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::LocalDevVPN.app was not found at: $APP_PATH"
+            find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 4 -print || true
             exit 1
-          }
-
-          APPEX_PATH=$(find "$APP_PATH/PlugIns" -maxdepth 1 -name '*.appex' -print -quit)
-          test -n "$APPEX_PATH" || {
-            echo "::error::The TunnelProv app extension was not found in the archive."
+          fi
+          APPEX_PATH=$(find "$APP_PATH/PlugIns" -maxdepth 1 -type d -name "*.appex" -print -quit 2>/dev/null || true)
+          if [ -z "$APPEX_PATH" ]; then
+            echo "::error::TunnelProv.appex is missing; VPN extension was not embedded."
+            find "$APP_PATH" -maxdepth 4 -print
             exit 1
-          }
-
+          fi
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$APP_PATH" "$RUNNER_TEMP/ipa/Payload/LocalDevVPN.app"
           cd "$RUNNER_TEMP/ipa"
           ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
-
-          unzip -l "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
           test -s "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
+          unzip -l "$GITHUB_WORKSPACE/LocalDevVPN-unsigned.ipa"
 
-      - name: Upload unsigned IPA artifact
+      - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
           name: LocalDevVPN-unsigned-IPA
           path: LocalDevVPN-unsigned.ipa
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalDevVPN-build-diagnostics
+          path: |
+            ${{ runner.temp }}/resolve-packages.log
+            ${{ runner.temp }}/xcodebuild-build.log
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Build notice
@@ -82,6 +107,6 @@ jobs:
           {
             echo "## LocalDevVPN iOS build"
             echo ""
-            echo "- Output: unsigned IPA build artifact"
-            echo "- This file is not installable until it is signed with valid Apple provisioning and VPN Network Extension entitlements."
+            echo "- Output: unsigned IPA build artifact (when build succeeds)"
+            echo "- An unsigned IPA is not installable until signed with valid Apple provisioning and VPN Network Extension entitlements."
           } >> "$GITHUB_STEP_SUMMARY"
